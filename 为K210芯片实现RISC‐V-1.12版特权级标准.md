@@ -361,9 +361,15 @@ Some(MachineTrap::StoreFault(addr)) => {
 
 ## 结语
 
-通过以上的方法，我们能够在遵守1.9.1版RISC-V标准的K210芯片上，运行RISC-V 特权级架构1.12版本的各类内核，从而扩展了K210芯片的生命周期。由此可见，SBI固件是一种提升软硬件兼容性的解决方案，通过在SBI固件上的各类兼容性设计，芯片产品的生命周期可被延长，维护成本也可一并降低。文章中为K210芯片设计的兼容性方法也可为未来的芯片软硬件设计提供参考。
+通过以上的方法，我们能够在遵守1.9.1版RISC-V标准的K210芯片上，运行RISC-V特权级架构1.12版本的各类内核，从而扩展了K210芯片的生命周期。由此可见，SBI固件是一种提升软硬件兼容性的解决方案，通过在SBI固件上的各类兼容性设计，芯片产品的生命周期可被延长，维护成本也可一并降低。文章中为K210芯片设计的兼容性方法也可为未来的芯片软硬件设计提供参考。
 
 阅读到这里的朋友中，既有像K210团队这样的先驱者，也有那些逐步将新思想与技术推广开来的实践者。无论站在创新前沿，还是传播和应用已有的知识，我们都为推动技术进步做出了独特的贡献。RISC-V架构正式在这样的群体下，从生根发芽到枝繁叶茂、独当一面。我们终将在计算机历史的漫卷中，见证RISC-V浓墨重彩的一页！
+
+## 参考文献
+
+1. Waterman, Andrew, et al. "The RISC-V instruction set manual volume II: Privileged architecture version 1.9.1." EECS Department, University of California, Berkeley. (2016)
+2. The RISC-V Community. "The RISC-V Instruction Set Manual: Volume II", version 1.12. (2024)
+3. Yifan Wu, et al. "为 rCore-Tutorial 提供 K210 支持". URL: https://github.com/rcore-os/rCore-Tutorial/issues/80 . (2020)
 
 ## 附录：RISC-V 1.12版特权指令虚拟地址翻译过程
 
