@@ -26,8 +26,8 @@ RISC-V是一个快速演进的指令集。和x86、ARM等历史厚重的指令�
 
 具体来说，K210具有的1.9.1版本和目前的1.12版本存在以下的差异：
 
-- 虚拟地址翻译设置位于`sptbr`和`mstatus.VM`中，而不是统一位于`satp`寄存器中；
-- 页表刷新指令是`sfence.vm vaddr`，而不是`sfence.vma vaddr, asid`；
+- 虚拟地址翻译设置时，页表设置并非统一位于`satp`寄存器，而是将页表基地址和地址空间标识符位于`sptbr`中，但页表翻译模式位于`mstatus.VM`中；
+- 页表刷新指令是`sfence.vm [vaddr]`，而不是`sfence.vma [vaddr][, asid]`；
 - 不存在单独的页异常，即页表读取异常（Load page fault）和页表保存/原子操作异常（Store/AMO page fault），而是合并到读取权限错误（Load access fault）和保存/原子操作权限错误（Store/AMO access fault）中。
 
 此外，针对操作系统开发，两版本的差异还有以下内容：
