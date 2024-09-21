@@ -88,7 +88,88 @@ RISC-V操作系统中，在页表配置完毕后，还需要使用页表刷新�
 
 我们发现，特权内存隔离指令从旧版本`SFENCE.VM`升级为了新版本的`SFENCE.VMA`。相比于旧版本的`SFENCE.VM`指令，新版本`SFENCE.VMA`不再从`sptbr`寄存器中决定隔离指令影响的地址空间，而是增加了`rs2`参数，用于决定地址空间；`rs1`决定的虚拟地址参数仍然是相同的。
 
-当我们希望从机器态（M态）软件模拟新版本指令集时，我们通常仅能模拟二进制编码上不存在的指令，而不是更改已有指令的执行逻辑。那么，新旧版本的内存管理隔离指令在二进制编码上相同吗？我们继续查阅手册：
+当我们希望从机器态（M态）软件模拟新版本指令集时，我们通常仅能模拟二进制编码上不存在的指令，而不是更改已有指令的执行逻辑。那么，新旧版本的内存管理隔离指令在二进制编码上相同吗？我们继续查阅手册，可以得出以下的对比：
+
+| 指令 | 31-25 | 24-20 | 19-16 | 15-12 | 11-7 | 6-0 |
+|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| `SFENCE.VMA` | 0001001 | `rs2` | `rs1` | 000 | 00000 | 1110011 |
+| `SFENCE.VM`  | 0001000 | 00100 | `rs1` | 000 | 00000 | 1110011 |
+
+我们发现，新旧两条指令的二进制表示在31-25位上是不同的，他们代表着不同的操作数常量。这意味着，无论`rs1`和`rs2`是哪个寄存器，我们总能通过31-25位的区别区分这两条指令。事实上，当我们尝试在K210硬件上运行`SFENCE.VMA`指令的二进制码时，我们会得到一个非法指令异常，这意味着K210实现的1.9.1版本RISC-V硬件并不存在`SFENCE.VMA`指令。
+
+如果我们处理新版指令执行返回的异常，然后在异常处理代码中，运行旧版本的指令，能达到刷新页表的效果吗？
+
+为了完成我们的设想，RustSBI-K210项目编写了以下的[代码](https://github.com/rustsbi/rustsbi-k210/blob/82d9d9b1ca42fe28a43ca60c766a84052759d0f7/rustsbi-k210/src/execute.rs#L113C1-L121C2)：
+
+```rust
+fn emulate_illegal_instruction(ctx: &mut SupervisorContext, ins: usize) -> bool {
+    /* 省略 feature::emulate_rdtime(ctx, ins) …… */
+    if feature::emulate_sfence_vma(ctx, ins) {
+        return true;
+    }
+    false
+}
+```
+
+代码段中，`emulate_sfence_vma`函数的实现如下：
+
+```rust
+// There is no `sfence.vma` in 1.9.1 privileged spec; however there is a `sfence.vm`.
+// For backward compability, here we emulate the first instruction using the second one.
+// sfence.vma: | 31..25 funct7=SFENCE.VMA(0001001) | 24..20 rs2/asid | 19..15 rs1/vaddr |
+//               14..12 funct3=PRIV(000) | 11..7 rd, =0 | 6..0 opcode=SYSTEM(1110011) |
+// sfence.vm(1.9):  | 31..=20 SFENCE.VM(000100000100) | 19..15 rs1/vaddr |
+//               14..12 funct3=PRIV(000) | 11..7 rd, =0 | 6..0 opcode=SYSTEM(1110011) |
+
+#[inline]
+pub fn emulate_sfence_vma(ctx: &mut SupervisorContext, ins: usize) -> bool {
+    if ins & 0xFE007FFF == 0x12000073 {
+        // sfence.vma instruction
+        // discard rs2 // let _rs2_asid = ((ins >> 20) & 0b1_1111) as u8;
+        // let rs1_vaddr = ((ins >> 15) & 0b1_1111) as u8;
+        // read paging mode from satp (sptbr)
+        let satp_bits = satp::read().bits();
+        // bit 63..20 is not readable and writeable on K210, so we cannot
+        // decide paging type from the 'satp' register.
+        // that also means that the asid function is not usable on this chip.
+        // we have to fix it to be Sv39.
+        let ppn = satp_bits & 0xFFF_FFFF_FFFF; // 43..0 PPN WARL
+                                               // write to sptbr
+        let sptbr_bits = ppn & 0x3F_FFFF_FFFF;
+        unsafe { asm!("csrw 0x180, {}", in(reg) sptbr_bits) }; // write to sptbr
+                                                               // enable paging (in v1.9.1, mstatus: | 28..24 VM[4:0] WARL | ... )
+        let mut mstatus_bits: usize;
+        unsafe { asm!("csrr {}, mstatus", out(reg) mstatus_bits) };
+        mstatus_bits &= !0x1F00_0000;
+        mstatus_bits |= 9 << 24;
+        unsafe { asm!("csrw mstatus, {}", in(reg) mstatus_bits) };
+        ctx.mstatus = mstatus::read();
+        // emulate with sfence.vm (declared in privileged spec v1.9)
+        unsafe { asm!(".word 0x10400073") }; // sfence.vm x0
+                                             // ::"r"(rs1_vaddr)
+        ctx.mepc = ctx.mepc.wrapping_add(4); // skip current instruction
+        return true;
+    } else {
+        return false; // is not a sfence.vma instruction
+    }
+}
+```
+
+在判断是否为新版`SFENCE.VMA`指令后，这段代码完成了两部分功能。
+
+首先，它取出新版`satp`寄存器中的物理页号`PPN`，保存到旧版本的`sptbr`寄存器中。由于两个寄存器的CSR编号相同（均为`0x180`），新版本系统写入`satp`寄存器时，事实上将`sptbr`看作是一个临时的数据保存位置，在`SFENCE.VM`指令执行前暂时保存着以`satp`格式编码的数据。我们以1.12版本`satp`的二进制编码取出保存于其中的`PPN`和`MODE`，分别保存到1.9.1版本的`sptbr`和`mstatus.VM`寄存器中。
+
+在这之后，我们执行`SFENCE.VM`指令，真正完成硬件上的页表刷新功能。虽然`SFENCE.VM`给出了`vaddr`参数，且根据1.9.1版本手册，`sptbr`寄存器中应当保存`ASID`参数，但是查阅K210使用的Rocket RISC-V核源码，这两个参数并未被使用。根据1.12版本手册，我们阅读到以下的内容：
+
+> 11.2.1 特权内存管理隔离指令
+>
+> ……
+>
+> 过度隔离始终是合法的，例如，仅基于 `rs1` 和/或 `rs2` 中的位子集进行隔离，和/或简单地将所有 `SFENCE.VMA` 指令视为具有 `rs1=x0` 和/或 `rs2=x0`。例如，更简单的实现可以忽略 `rs1` 中的虚拟地址和 `rs2` 中的 `ASID` 值并始终执行全局隔离。当 `rs1` 中保存无效的虚拟地址时不引发异常的选择有助于实现这种类型的简化。
+
+出于K210的处理器核未使用`vaddr`和`ASID`参数，我们将执行一条`rs1=x0`为参数的`SFENCE.VM`指令，以表示隔离了所有地址空间、所有虚拟地址有关的页表缓存；它属于1.12版本手册中提到的“过度隔离”，因此符合RISC-V 1.12特权指令集的标准。
+
+此外，异常处理结束时，我们应当增加`mepc`寄存器的值，表示模拟的`SFENCE.VMA`指令执行成功，RISC-V硬件应当跳过而不是再次执行此条指令。到这里，我们已经完整地在K210芯片上，运用1.9.1版本硬件实现了RISC-V 1.12特权指令集的页表翻译部分。恭喜您！
 
 ## 外部中断
 
