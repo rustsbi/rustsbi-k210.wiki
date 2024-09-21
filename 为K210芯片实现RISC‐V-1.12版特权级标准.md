@@ -171,7 +171,76 @@ pub fn emulate_sfence_vma(ctx: &mut SupervisorContext, ins: usize) -> bool {
 
 此外，异常处理结束时，我们应当增加`mepc`寄存器的值，表示模拟的`SFENCE.VMA`指令执行成功，RISC-V硬件应当跳过而不是再次执行此条指令。到这里，我们已经完整地在K210芯片上，运用1.9.1版本硬件实现了RISC-V 1.12特权指令集的页表翻译部分。恭喜您！
 
-## 外部中断
+## 特权态外部中断
+
+外部中断是RISC-V架构中重要的中断来源，内核使用外部中断处理外设中产生的外部事件。虽然RISC-V 1.9.1版本中定义了特权态（S态）外部中断，但是出于未知的原因，K210芯片上无法触发特权态外部中断。为了满足内核使用外部中断的需求，RustSBI-K210增加了额外的SBI调用，为S态注册外部中断的入口地址，从而允许内核处理外部中断。
+
+RustSBI-K210的机器态（M态）软件并不使用中断。因此，当机器态中断信号产生时，RustSBI-K210全部转发到特权态。我们编写的[代码](https://github.com/rustsbi/rustsbi-k210/blob/82d9d9b1ca42fe28a43ca60c766a84052759d0f7/rustsbi-k210/src/execute.rs#L40)如下：
+
+```rust
+Some(MachineTrap::ExternalInterrupt()) => unsafe {
+    let ctx = rt.context_mut();
+    feature::call_supervisor_interrupt(ctx)
+},
+```
+
+这里，`call_supervisor_interrupt`的实现[如下](https://github.com/rustsbi/rustsbi-k210/blob/82d9d9b1ca42fe28a43ca60c766a84052759d0f7/rustsbi-k210/src/feature/supervisor_interrupt.rs#L7)：
+
+```rust
+pub unsafe fn call_supervisor_interrupt(ctx: &mut SupervisorContext) {
+    let mut mstatus: usize;
+    asm!("csrr {}, mstatus", out(reg) mstatus);
+    // set mstatus.mprv
+    mstatus |= 1 << 17;
+    // it may trap from U/S Mode
+    // save mpp and set mstatus.mpp to S Mode
+    let mpp = (mstatus >> 11) & 3;
+    mstatus = mstatus & !(3 << 11);
+    mstatus |= 1 << 11;
+    // drop mstatus.mprv protection
+    asm!("csrw mstatus, {}", in(reg) mstatus);
+    // compiler helps us save/restore caller-saved registers
+    devintr();
+    // restore mstatus
+    mstatus = mstatus & !(3 << 11);
+    mstatus |= mpp << 11;
+    mstatus -= 1 << 17;
+    asm!("csrw mstatus, {}", in(reg) mstatus);
+    ctx.mstatus = mstatus::read();
+}
+```
+
+在这段代码中，我们保存`mstatus.MPP`的值，重新设置其值为1，说明将这个中断转发到S态。随后，我们调用`devintr`函数，进入S态调用中断处理函数。当函数返回后，我们恢复先前`mstatus.MPP`的值，以继续运行随后的处理代码。
+
+中断处理函数是如何给定的呢？我们设置了特殊的SBI调用`sbi_rustsbi_k210_sext`，来设置S态外部中断的入口函数。这个SBI调用专属于RustSBI-K210，它的扩展编号和函数编号分别为`0x0A000004`和`0x210`。当SBI调用进入M态时，RustSBI-K210判断它是否为此设置函数，[代码](https://github.com/rustsbi/rustsbi-k210/blob/82d9d9b1ca42fe28a43ca60c766a84052759d0f7/rustsbi-k210/src/feature/supervisor_interrupt.rs#L20)如下：
+
+```rust
+// We use implementation specific sbi_rustsbi_k210_sext function (extension
+// id: 0x0A000004, function id: 0x210) to register S-level interrupt handler
+// for K210 chip only. This chip uses 1.9.1 version of privileged spec,
+// which did not declare any S-level external interrupts.
+#[inline]
+pub fn emulate_sbi_rustsbi_k210_sext(ctx: &mut SupervisorContext) -> bool {
+    if ctx.a7 == 0x0A000004 && ctx.a6 == 0x210 {
+        unsafe {
+            DEVINTRENTRY = ctx.a0;
+        }
+        // enable mext
+        unsafe {
+            mie::set_mext();
+        }
+        // return values
+        ctx.a0 = 0; // SbiRet::error = SBI_SUCCESS
+        ctx.a1 = 0; // SbiRet::value = 0
+        ctx.mepc = ctx.mepc.wrapping_add(4); // PC += 4
+        return true;
+    } else {
+        return false;
+    }
+}
+```
+
+这个专有的SBI调用将设置全局变量`DEVINTRENTRY`，并打开M态的外部中断开关，以供K210硬件在外部中断时通过`devintr`函数调用S态内核软件设置的中断入口。至此，K210上的特权态外部中断已经被良好处理，K210上的内核通过调用RustSBI-K210，可以正常地注册和监听外部中断。
 
 ## 转发页异常
 
