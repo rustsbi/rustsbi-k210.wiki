@@ -34,6 +34,10 @@ RISC-V是一个快速演进的指令集。和x86、ARM等历史厚重的指令�
 
 - 为了允许访问页表设置中`U=1`的页，应将`sstatus`的`PUM`位应设为1，而不是将`sstatus`的`SUM`位设为0。
 
+最后，仍然一些差异是K210硬件上独有的，而与1.9.1版本特权指令集关联不紧：
+
+- K210上不存在特权态（S态）外部中断。
+
 原来有这么多地方不一样！在不更改K210硬件的前提下，为了尽可能无缝地运行1.12版本的操作系统内核，我们可以设计一款权限高于内核特权态的软件，为内核处理版本间的兼容性问题。让我们开始吧！
 
 ## 从MMU到MMU的兼容性
@@ -242,7 +246,124 @@ pub fn emulate_sbi_rustsbi_k210_sext(ctx: &mut SupervisorContext) -> bool {
 
 这个专有的SBI调用将设置全局变量`DEVINTRENTRY`，并打开M态的外部中断开关，以供K210硬件在外部中断时通过`devintr`函数调用S态内核软件设置的中断入口。至此，K210上的特权态外部中断已经被良好处理，K210上的内核通过调用RustSBI-K210，可以正常地注册和监听外部中断。
 
-## 转发页异常
+## 页异常
+
+页的交换是虚拟内存操作系统的重要功能，它的软件设计依赖于硬件提供的页异常功能。我们阅读1.9.1版本的RISC-V特权级手册，能发现以下的内容：
+
+![图片](https://github.com/user-attachments/assets/bcb2a76c-2997-4de1-8b3c-6a01248d8b88)
+
+而1.12版本的手册中这样描述：
+
+![图片](https://github.com/user-attachments/assets/7bd0df25-9d2a-42fd-88ed-6c324c161d8b)
+
+我们发现，相比RISC-V 1.12版本，RISC-V 1.9.1版本不存在独立的页异常。事实上，1.9.1版本的页异常合并到访存异常中，当页异常发生时，硬件将调用访存异常的软件逻辑，这为操作系统的缺页处理功能带来不便。
+
+为了解决这个问题，操作系统可以在内核态的访存异常逻辑中，判断异常是否属于页异常。事实上，我们也可以通过机器态程序判断异常类型；机器态程序在访存异常产生时，模拟页表的访问过程，判断硬件抛出的访存异常是否属于页异常。RustSBI-K210中此部分的[处理逻辑](https://github.com/rustsbi/rustsbi-k210/blob/82d9d9b1ca42fe28a43ca60c766a84052759d0f7/rustsbi-k210/src/feature/delegate_page_fault.rs)如下：
+
+```rust
+// This function will lookup virtual memory module and page table system
+// if memory fault from address `addr` is a page fault, return true
+// otherwise when not a page fault, or when paging is disabled, return false
+pub fn is_page_fault(addr: usize) -> bool {
+    if !is_s1p9_mstatus_sv39_mode() {
+        return false;
+    }
+    if !check_sext_sv39(addr) {
+        return true;
+    }
+    let base_ppn = read_sptbr_ppn();
+    let level_2_ppn = unsafe {
+        let vpn2 = (addr >> 30) & 0x1FF;
+        let ptr = ((base_ppn << 12) as *const usize).add(vpn2);
+        let level_2_pte = if let Ok(ans) = try_read_address(ptr) {
+            ans
+        } else {
+            // level 2 ppn read failed
+            return true;
+        };
+        if (level_2_pte & 0b1) == 0 {
+            // level 2 pte is not valid
+            return true;
+        }
+        if (level_2_pte & 0b1110) != 0b0000 && (level_2_pte >> 10) & 0x3FFFF != 0 {
+            // 大页对齐出错，返回页异常
+            // level 2 huge page align not satisfied
+            return true;
+        }
+        (level_2_pte >> 10) & 0x3F_FFFF_FFFF
+    };
+    let level_1_ppn = unsafe {
+        let vpn1 = (addr >> 21) & 0x1FF;
+        let ptr = ((level_2_ppn << 12) as *const usize).add(vpn1);
+        let level_1_pte = if let Ok(ans) = try_read_address(ptr) {
+            ans
+        } else {
+            // level 1 ppn read failed
+            return true;
+        };
+        if (level_1_pte & 0b1) == 0 {
+            // level 1 pte is not valid
+            return true;
+        }
+        if (level_1_pte & 0b1110) != 0b0000 && (level_1_pte >> 10) & 0x1FF != 0 {
+            // 大页对齐出错，返回页异常
+            // level 1 huge page align not satisfied
+            return true;
+        }
+        (level_1_pte >> 10) & 0x3F_FFFF_FFFF
+    };
+    let _ppn = unsafe {
+        let vpn0 = (addr >> 12) & 0x1FF;
+        let ptr = ((level_1_ppn << 12) as *const usize).add(vpn0);
+        let final_pte = if let Ok(ans) = try_read_address(ptr) {
+            ans
+        } else {
+            // level 0 ppn read failed
+            return true;
+        };
+        if (final_pte & 0b1) == 0 {
+            // level 0 pte is not valid
+            return true;
+        }
+        if (final_pte & 0b1110) == 0b0000 {
+            // level 0 page cannot have leaves
+            return true;
+        }
+        (final_pte >> 10) & 0x3F_FFFF_FFFF
+    };
+    // 到这一步都没有错误，说明查找是成功的，并非页异常
+    false
+}
+```
+
+此处，`is_page_fault`函数能够判断1.9.1版本访存异常的类型。在异常处理入口，RustSBI-K210编写[以下](https://github.com/rustsbi/rustsbi-k210/blob/82d9d9b1ca42fe28a43ca60c766a84052759d0f7/rustsbi-k210/src/execute.rs#L62C1-L83C14)的代码：
+
+```
+            Some(MachineTrap::LoadFault(addr)) => {
+                let ctx = rt.context_mut();
+                if feature::is_page_fault(addr) {
+                    unsafe { feature::do_transfer_trap(ctx, Trap::Exception(Exception::LoadPageFault)) }
+                } else {
+                    unsafe { feature::do_transfer_trap(ctx, Trap::Exception(Exception::LoadFault)) }
+                }
+            }
+            Some(MachineTrap::StoreFault(addr)) => {
+                let ctx = rt.context_mut();
+                if feature::is_page_fault(addr) {
+                    unsafe { feature::do_transfer_trap(ctx, Trap::Exception(Exception::StorePageFault)) }
+                } else {
+                    unsafe { feature::do_transfer_trap(ctx, Trap::Exception(Exception::StoreFault)) }
+                }
+            }
+```
+
+这里，在LoadFault和StoreFault产生时，判断是否属于页异常；如果属于，就转发到特权态，供内核识别。使用这种方法，RustSBI-K210可以辅助内核完成1.9.1版本异常类型的判断，从而可以增强与1.12版本内核的兼容性。
+
+## 结语
+
+通过以上的方法，我们能够在遵守1.9.1版RISC-V标准的K210芯片上，运行RISC-V 特权级架构1.12版本的各类内核，从而扩展了K210芯片的生命周期。由此可见，SBI固件是一种提升软硬件兼容性的解决方案，通过在SBI固件上的各类兼容性设计，芯片产品的生命周期可被延长，维护成本也可一并降低。文章中为K210芯片设计的兼容性方法也可为未来的芯片软硬件设计提供参考。
+
+阅读到这里的朋友中，既有像K210团队这样的先驱者，也有那些逐步将新思想与技术推广开来的实践者。无论站在创新前沿，还是传播和应用已有的知识，我们都为推动技术进步做出了独特的贡献。RISC-V架构正式在这样的群体下，从生根发芽到枝繁叶茂、独当一面。我们终将在计算机历史的漫卷中，见证RISC-V浓墨重彩的一页！
 
 ## 附录：RISC-V 1.12版特权指令虚拟地址翻译过程
 
