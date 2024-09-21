@@ -338,23 +338,23 @@ pub fn is_page_fault(addr: usize) -> bool {
 
 此处，`is_page_fault`函数能够判断1.9.1版本访存异常的类型。在异常处理入口，RustSBI-K210编写[以下](https://github.com/rustsbi/rustsbi-k210/blob/82d9d9b1ca42fe28a43ca60c766a84052759d0f7/rustsbi-k210/src/execute.rs#L62C1-L83C14)的代码：
 
-```
-            Some(MachineTrap::LoadFault(addr)) => {
-                let ctx = rt.context_mut();
-                if feature::is_page_fault(addr) {
-                    unsafe { feature::do_transfer_trap(ctx, Trap::Exception(Exception::LoadPageFault)) }
-                } else {
-                    unsafe { feature::do_transfer_trap(ctx, Trap::Exception(Exception::LoadFault)) }
-                }
-            }
-            Some(MachineTrap::StoreFault(addr)) => {
-                let ctx = rt.context_mut();
-                if feature::is_page_fault(addr) {
-                    unsafe { feature::do_transfer_trap(ctx, Trap::Exception(Exception::StorePageFault)) }
-                } else {
-                    unsafe { feature::do_transfer_trap(ctx, Trap::Exception(Exception::StoreFault)) }
-                }
-            }
+```rust
+Some(MachineTrap::LoadFault(addr)) => {
+    let ctx = rt.context_mut();
+    if feature::is_page_fault(addr) {
+        unsafe { feature::do_transfer_trap(ctx, Trap::Exception(Exception::LoadPageFault)) }
+    } else {
+        unsafe { feature::do_transfer_trap(ctx, Trap::Exception(Exception::LoadFault)) }
+    }
+}
+Some(MachineTrap::StoreFault(addr)) => {
+    let ctx = rt.context_mut();
+    if feature::is_page_fault(addr) {
+        unsafe { feature::do_transfer_trap(ctx, Trap::Exception(Exception::StorePageFault)) }
+    } else {
+        unsafe { feature::do_transfer_trap(ctx, Trap::Exception(Exception::StoreFault)) }
+    }
+}
 ```
 
 这里，在`LoadFault`和`StoreFault`产生时，判断是否属于页异常；如果属于，就转发到特权态，供内核识别。使用这种方法，RustSBI-K210可以辅助内核完成1.9.1版本异常类型的判断，从而可以增强与1.12版本内核的兼容性。
